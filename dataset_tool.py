@@ -18,7 +18,9 @@ import traceback
 import numpy as np
 import PIL.Image
 import PIL.ImageOps
+from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 #----------------------------------------------------------------------------
 
@@ -49,9 +51,11 @@ class TFRecordExporter:
     def close(self):
         if self.print_progress:
             print('%-40s\r' % 'Flushing data...', end='', flush=True)
-        for tfr_writer in self.tfr_writers:
-            tfr_writer.close()
-        self.tfr_writers = []
+        # A flush failure at one resolution must not leave the others open.
+        with ExitStack() as pending:
+            for tfr_writer in self.tfr_writers:
+                pending.callback(tfr_writer.close)
+            self.tfr_writers = []
         if self.print_progress:
             print('%-40s\r' % '', end='', flush=True)
             print('Added %d images.' % self.cur_images)
@@ -538,10 +542,25 @@ def create_from_images(tfrecord_dir, image_dir, shuffle=1, resize=128, backgroun
             load_emote(path, resize, background)
         print('Checked %d images at %dx%d.' % (len(files), resize, resize))
         return
-    with TFRecordExporter(tfrecord_dir, len(files)) as tfr:
-        order = tfr.choose_shuffled_order() if shuffle else range(len(files))
-        for idx in order:
-            tfr.add_image(load_emote(files[idx], resize, background))
+    destination = Path(tfrecord_dir)
+    if os.path.lexists(str(destination)):
+        raise FileExistsError('Choose a new output directory for the dataset')
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    # Keep the final basename for TFRecord prefixes. Move the complete directory
+    # only after every input and every resolution has been flushed successfully.
+    with TemporaryDirectory(prefix='.emote-export-', dir=str(destination.parent)) as temporary:
+        staged = Path(temporary) / destination.name
+        with TFRecordExporter(str(staged), len(files)) as tfr:
+            order = tfr.choose_shuffled_order() if shuffle else range(len(files))
+            for idx in order:
+                tfr.add_image(load_emote(files[idx], resize, background))
+        for level in range(2, int(resize).bit_length()):
+            record = staged / ('%s-r%02d.tfrecords' % (destination.name, level))
+            if not record.is_file() or not record.stat().st_size:
+                raise OSError('Missing or empty TFRecord level')
+        if os.path.lexists(str(destination)):
+            raise FileExistsError('Output directory appeared during export')
+        staged.rename(destination)
 
 #----------------------------------------------------------------------------
 

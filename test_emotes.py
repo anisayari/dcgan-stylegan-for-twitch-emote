@@ -36,18 +36,19 @@ class EmoteTests(unittest.TestCase):
         np.testing.assert_array_equal(result[:, 1, 0], [255, 255, 255])
         np.testing.assert_array_equal(result[:, 1, 1], [255, 0, 0])
 
-    @patch.object(dataset_tool, "TFRecordExporter")
-    def test_default_and_positional_resolution(self, exporter):
+    def test_default_and_positional_resolution(self):
         Image.new("L", (4, 4), 35).save(self.root / "b.png")
         Image.new("L", (4, 4), 77).save(self.root / "a.png")
-        for args, size in [([], 128), (["16"], 16)]:
-            exporter.reset_mock()
-            writer = exporter.return_value.__enter__.return_value
-            dataset_tool.execute_cmdline(self.base + args + ["--shuffle", "0"])
-            exporter.assert_called_once_with(self.output, 2)
-            arrays = [args[0] for args, kwargs in writer.add_image.call_args_list]
-            self.assertEqual([x.shape for x in arrays], [(3, size, size)] * 2)
-            self.assertEqual([x[0, 0, 0] for x in arrays], [77, 35])
+        with patch.dict("sys.modules", {"tensorflow": fake_tensorflow()}):
+            for args, size in [([], 128), (["16"], 16)]:
+                output = self.root / str(size)
+                command = self.base.copy()
+                command[2] = str(output)
+                dataset_tool.execute_cmdline(command + args + ["--shuffle", "0"])
+                for level in range(2, size.bit_length()):
+                    data = (output / f"{size}-r{level:02d}.tfrecords").read_bytes()
+                    length = 3 * (2**level)**2
+                    self.assertEqual(data, bytes([77]) * length + bytes([35]) * length)
 
     def test_bad_image_identifies_file(self):
         (self.root / "broken.png").write_bytes(b"invalid")
@@ -61,3 +62,95 @@ class EmoteTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "No supported"):
             dataset_tool.execute_cmdline(self.base)
         self.assertFalse(Path(self.output).exists())
+
+    def test_existing_dataset_is_never_replaced(self):
+        Image.new("L", (4, 4), 35).save(self.root / "item.png")
+        target = Path(self.output)
+        target.mkdir()
+        previous = target / "output-r02.tfrecords"
+        previous.write_bytes(b"previous")
+        with patch.object(dataset_tool, "TFRecordExporter") as writer:
+            with self.assertRaises(FileExistsError):
+                dataset_tool.execute_cmdline(self.base)
+            writer.assert_not_called()
+        self.assertEqual(previous.read_bytes(), b"previous")
+        dataset_tool.execute_cmdline(self.base + ["--check-only"])
+
+    def test_failed_import_leaves_no_partial_files_and_can_be_retried(self):
+        Image.new("L", (4, 4), 35).save(self.root / "a.png")
+        (self.root / "b.png").write_bytes(b"broken")
+        with patch.dict("sys.modules", {"tensorflow": fake_tensorflow()}):
+            with self.assertRaisesRegex(ValueError, "b.png"):
+                dataset_tool.execute_cmdline(self.base + ["8", "--shuffle", "0"])
+            self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["a.png", "b.png"])
+            Image.new("L", (4, 4), 77).save(self.root / "b.png")
+            dataset_tool.create_from_images(self.output + "/", self.root, shuffle=0, resize=8)
+        for level, size in [(2, 4), (3, 8)]:
+            data = (Path(self.output) / f"output-r{level:02d}.tfrecords").read_bytes()
+            self.assertEqual(data, bytes([35]) * (3 * size * size) + bytes([77]) * (3 * size * size))
+
+    def test_flush_error_closes_all_levels_and_does_not_publish(self):
+        Image.new("L", (8, 8), 42).save(self.root / "ok.png")
+        closed = []
+        modules = {"tensorflow": fake_tensorflow(closed)}
+        with patch.dict("sys.modules", modules), self.assertRaisesRegex(OSError, "simulated"):
+            dataset_tool.execute_cmdline(self.base + ["16"])
+        self.assertEqual(sorted(closed), ["output-r02.tfrecords", "output-r03.tfrecords", "output-r04.tfrecords"])
+        self.assertEqual(list(self.root.iterdir()), [self.root / "ok.png"])
+
+    def test_empty_resolution_cannot_be_published(self):
+        Image.new("L", (4, 4), 35).save(self.root / "item.png")
+        tf = fake_tensorflow()
+        tf.python_io.TFRecordWriter.write = lambda writer, data: None
+        with patch.dict("sys.modules", {"tensorflow": tf}), self.assertRaisesRegex(OSError, "empty TFRecord"):
+            dataset_tool.execute_cmdline(self.base + ["4"])
+        self.assertFalse(Path(self.output).exists())
+
+    def test_destination_created_during_flush_is_preserved(self):
+        Image.new("L", (4, 4), 35).save(self.root / "item.png")
+        tf = fake_tensorflow()
+        writer = tf.python_io.TFRecordWriter
+        close = writer.close
+        destination = Path(self.output)
+
+        def finish(current):
+            close(current)
+            destination.mkdir()
+            (destination / "prior").write_bytes(b"untouched")
+
+        writer.close = finish
+        with patch.dict("sys.modules", {"tensorflow": tf}), self.assertRaises(FileExistsError):
+            dataset_tool.execute_cmdline(self.base + ["4"])
+        self.assertEqual((destination / "prior").read_bytes(), b"untouched")
+        self.assertEqual(sorted(p.name for p in self.root.iterdir()), ["item.png", "output"])
+
+
+def fake_tensorflow(closed=None):
+    """Exercise the actual exporter and downsampling without TensorFlow or a GPU."""
+    from types import SimpleNamespace
+
+    class Writer:
+        def __init__(self, path, options):
+            self.file = Path(path)
+            self.payload = bytearray()
+
+        def write(self, payload):
+            self.payload.extend(payload)
+
+        def close(self):
+            self.file.write_bytes(self.payload)
+            if closed is not None:
+                name = self.file.name
+                closed.append(name)
+                if name.endswith("r03.tfrecords"):
+                    raise OSError("simulated flush error")
+
+    def example(features):
+        return SimpleNamespace(SerializeToString=lambda: features.feature["data"].bytes_list.value[0])
+
+    return SimpleNamespace(
+        python_io=SimpleNamespace(TFRecordWriter=Writer, TFRecordCompressionType=SimpleNamespace(NONE=0),
+                                  TFRecordOptions=lambda options: options),
+        train=SimpleNamespace(Example=example, Features=SimpleNamespace, Feature=SimpleNamespace,
+                              Int64List=SimpleNamespace, BytesList=SimpleNamespace),
+    )
