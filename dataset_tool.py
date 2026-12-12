@@ -66,20 +66,26 @@ class TFRecordExporter:
         return order
 
     def add_image(self, img):
+        if self.shape is None:
+            if (img.ndim != 3 or img.shape[0] not in (1, 3) or img.shape[1] != img.shape[2]
+                    or img.shape[1] < 4 or img.shape[1] & (img.shape[1] - 1)):
+                raise ValueError('Expected one or three channels and a square power-of-two resolution of at least 4')
+        elif img.shape != self.shape:
+            raise ValueError('Every image in a dataset must have the same shape')
         import tensorflow as tf
         if self.print_progress and self.cur_images % self.progress_interval == 0:
             print('%d / %d\r' % (self.cur_images, self.expected_images), end='', flush=True)
         if self.shape is None:
             self.shape = img.shape
             self.resolution_log2 = int(np.log2(self.shape[1]))
-            assert self.shape[0] in [1, 3]
-            assert self.shape[1] == self.shape[2]
-            assert self.shape[1] == 2**self.resolution_log2
-            tfr_opt = tf.python_io.TFRecordOptions(tf.python_io.TFRecordCompressionType.NONE)
+            # Both writer APIs default to uncompressed records. TensorFlow 2
+            # removed python_io, while older releases may not expose tf.io.
+            writer = getattr(getattr(tf, 'io', None), 'TFRecordWriter', None)
+            if writer is None:
+                writer = tf.python_io.TFRecordWriter
             for lod in range(self.resolution_log2 - 1):
                 tfr_file = self.tfr_prefix + '-r%02d.tfrecords' % (self.resolution_log2 - lod)
-                self.tfr_writers.append(tf.python_io.TFRecordWriter(tfr_file, tfr_opt))
-        assert img.shape == self.shape
+                self.tfr_writers.append(writer(tfr_file, None))
         for lod, tfr_writer in enumerate(self.tfr_writers):
             if lod:
                 img = img.astype(np.float32)

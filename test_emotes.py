@@ -1,5 +1,7 @@
+import sys
 import tempfile
 import unittest
+from importlib.util import find_spec
 from pathlib import Path
 from unittest.mock import patch
 
@@ -75,6 +77,57 @@ class EmoteTests(unittest.TestCase):
             writer.assert_not_called()
         self.assertEqual(previous.read_bytes(), b"previous")
         dataset_tool.execute_cmdline(self.base + ["--check-only"])
+
+    def test_writer_rejects_bad_dimensions_even_with_optimized_python(self):
+        tf = fake_tensorflow()
+        exporter = dataset_tool.TFRecordExporter(self.output, 1, print_progress=False)
+        with patch.dict("sys.modules", {"tensorflow": tf}), exporter:
+            for shape in [(8, 8), (2, 8, 8), (3, 8, 4), (3, 2, 2), (3, 6, 6)]:
+                with self.subTest(shape=shape), self.assertRaises(ValueError):
+                    exporter.add_image(np.zeros(shape, dtype=np.uint8))
+            self.assertEqual(exporter.tfr_writers, [])
+            exporter.add_image(np.zeros((3, 8, 8), dtype=np.uint8))
+            with self.assertRaisesRegex(ValueError, "same shape"):
+                exporter.add_image(np.zeros((1, 8, 8), dtype=np.uint8))
+            self.assertEqual(exporter.cur_images, 1)
+
+    def test_modern_writer_does_not_require_python_io(self):
+        tf = fake_tensorflow()
+        tf.io = tf.python_io
+        del tf.python_io
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(self.root / "sample.png")
+        with patch.dict("sys.modules", {"tensorflow": tf}):
+            dataset_tool.create_from_images(self.output, self.root, resize=4)
+        expected = b"".join(bytes([value]) * 16 for value in (10, 20, 30))
+        self.assertEqual((Path(self.output) / "output-r02.tfrecords").read_bytes(), expected)
+
+    @unittest.skipUnless(find_spec("tensorflow"), "Optional TensorFlow runtime")
+    @unittest.skipIf(sys.flags.optimize > 1, "TensorFlow requires Python docstrings at import")
+    def test_tensorflow_round_trip_at_every_level(self):
+        import tensorflow as tf
+
+        y, x = np.indices((16, 16))
+        originals = []
+        for offset in range(3):
+            rgb = np.stack([x * 12, y * 15, ((x + y + offset) % 4) * 63]).astype(np.uint8)
+            Image.fromarray(rgb.transpose(1, 2, 0)).save(self.root / f"{offset}.png")
+            originals.append(rgb)
+        dataset_tool.create_from_images(self.output, self.root, shuffle=0, resize=16)
+        for level in range(2, 5):
+            path = str(Path(self.output) / f"output-r{level:02d}.tfrecords")
+            if hasattr(tf, "python_io"):
+                records = list(tf.python_io.tf_record_iterator(path))
+            else:
+                records = list(tf.data.TFRecordDataset([path]).as_numpy_iterator())
+            self.assertEqual(len(records), len(originals))
+            side = 2 ** level
+            block = 16 // side
+            for record, original in zip(records, originals):
+                fields = tf.train.Example.FromString(record).features.feature
+                self.assertEqual(tuple(fields["shape"].int64_list.value), (3, side, side))
+                expected = original.reshape(3, side, block, side, block).mean(axis=(2, 4))
+                self.assertEqual(fields["data"].bytes_list.value[0],
+                                 np.rint(expected).astype(np.uint8).tobytes())
 
     def test_failed_import_leaves_no_partial_files_and_can_be_retried(self):
         Image.new("L", (4, 4), 35).save(self.root / "a.png")

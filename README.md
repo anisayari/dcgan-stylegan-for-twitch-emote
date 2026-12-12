@@ -13,7 +13,11 @@ python -m unittest -v test_emotes
 python dataset_tool.py create_from_images datasets/emotes ./emotes 128 --check-only
 ```
 
-With the legacy TensorFlow environment below, repeat the second command without `--check-only` to write the dataset to a new directory. Omitting the resolution selects 128. Use a power of two starting at 4. Set `--shuffle 0` for sorted filenames or `--background white` to change the black matte.
+To write the dataset, install TensorFlow and repeat the second command without `--check-only`. The image importer supports the current `tf.io` writer and the legacy TensorFlow 1 writer. With TensorFlow installed, the tests read each resolution back and check the shape, order and pixels of synthetic patterns. Export was verified on CPU with TensorFlow 2.20. The original training and evaluation programs still require the legacy environment described below.
+
+Omitting the resolution selects 128. Use a power of two starting at 4. Set `--shuffle 0` for sorted filenames or `--background white` to change the black matte.
+
+Run TensorFlow with ordinary Python or `python -O`. Python’s `-OO` option strips docstrings that TensorFlow 2.20 needs during import. The CPU-only `--check-only` path remains independent of TensorFlow.
 
 The importer centers images without stretching, respects EXIF orientation, composites transparency and uses the first frame of an animation. It accepts PNG, JPEG, GIF, WebP, BMP and TIFF inputs supported by the installed Pillow build. Hidden files, symlinks, subdirectories and sidecar files are ignored. Choose a destination that does not exist. The importer prepares every resolution in a temporary directory next to the destination and renames the complete dataset after all writers close. A failed decode or write leaves the destination available for retry. A forced process termination can leave a hidden `.emote-export-*` directory. Check for an active export before removing it.
 
