@@ -1,8 +1,21 @@
 ## GANs for Twitch
 
-Developped by Defend Intelligence (Anis Ayari)
+Developed by Defend Intelligence (Anis Ayari)
 
-StyleGan originally developped by NVIDIA and modified by Anis Ayari.
+StyleGAN originally developed by NVIDIA and modified by Anis Ayari.
+
+### Preparing Twitch emotes
+
+Use local images you have permission to train on. Install NumPy and Pillow 6 or newer to check the inputs on CPU. The check never creates the output directory and does not import TensorFlow.
+
+```sh
+python -m unittest -v test_emotes
+python dataset_tool.py create_from_images datasets/emotes ./emotes 128 --check-only
+```
+
+With the legacy TensorFlow environment below, repeat the second command without `--check-only` to write the dataset to a new directory. Omitting the resolution selects 128. Use a power of two starting at 4. Set `--shuffle 0` for sorted filenames or `--background white` to change the black matte.
+
+The importer centers images without stretching, respects EXIF orientation, composites transparency and uses the first frame of an animation. It accepts PNG, JPEG, GIF, WebP, BMP and TIFF inputs supported by the installed Pillow build. Hidden files, symlinks, subdirectories and sidecar files are ignored. A failed write may leave partial records, so check the same source folder before exporting.
 
 ### Readme Style GAN by NVIDIA (original repo [here](https://github.com/NVlabs/stylegan) ): 
 ![Python 3.6](https://img.shields.io/badge/python-3.6-green.svg?style=plastic)

@@ -13,21 +13,12 @@ import sys
 import glob
 import argparse
 import threading
-import six.moves.queue as Queue # pylint: disable=import-error
+import queue as Queue
 import traceback
 import numpy as np
-import tensorflow as tf
 import PIL.Image
-import dnnlib.tflib as tflib
-
-from training import dataset
-from PIL import Image
-from PIL.Image import Image as PilImage
-from keras.preprocessing.image import load_img, img_to_array, array_to_img
-import cv2
-
-
-from training import dataset
+import PIL.ImageOps
+from pathlib import Path
 
 #----------------------------------------------------------------------------
 
@@ -71,6 +62,7 @@ class TFRecordExporter:
         return order
 
     def add_image(self, img):
+        import tensorflow as tf
         if self.print_progress and self.cur_images % self.progress_interval == 0:
             print('%d / %d\r' % (self.cur_images, self.expected_images), end='', flush=True)
         if self.shape is None:
@@ -91,7 +83,7 @@ class TFRecordExporter:
             quant = np.rint(img).clip(0, 255).astype(np.uint8)
             ex = tf.train.Example(features=tf.train.Features(feature={
                 'shape': tf.train.Feature(int64_list=tf.train.Int64List(value=quant.shape)),
-                'data': tf.train.Feature(bytes_list=tf.train.BytesList(value=[quant.tostring()]))}))
+                'data': tf.train.Feature(bytes_list=tf.train.BytesList(value=[quant.tobytes()]))}))
             tfr_writer.write(ex.SerializeToString())
         self.cur_images += 1
 
@@ -199,6 +191,9 @@ class ThreadPool(object):
 
 def display(tfrecord_dir):
     print('Loading dataset "%s"' % tfrecord_dir)
+    import tensorflow as tf
+    import dnnlib.tflib as tflib
+    from training import dataset
     tflib.init_tf({'gpu_options.allow_growth': True})
     dset = dataset.TFRecordDataset(tfrecord_dir, max_label_size='full', repeat=False, shuffle_mb=0)
     tflib.init_uninitialized_vars()
@@ -225,6 +220,9 @@ def display(tfrecord_dir):
 
 def extract(tfrecord_dir, output_dir):
     print('Loading dataset "%s"' % tfrecord_dir)
+    import tensorflow as tf
+    import dnnlib.tflib as tflib
+    from training import dataset
     tflib.init_tf({'gpu_options.allow_growth': True})
     dset = dataset.TFRecordDataset(tfrecord_dir, max_label_size=0, repeat=False, shuffle_mb=0)
     tflib.init_uninitialized_vars()
@@ -253,6 +251,9 @@ def extract(tfrecord_dir, output_dir):
 def compare(tfrecord_dir_a, tfrecord_dir_b, ignore_labels):
     max_label_size = 0 if ignore_labels else 'full'
     print('Loading dataset "%s"' % tfrecord_dir_a)
+    import tensorflow as tf
+    import dnnlib.tflib as tflib
+    from training import dataset
     tflib.init_tf({'gpu_options.allow_growth': True})
     dset_a = dataset.TFRecordDataset(tfrecord_dir_a, max_label_size=max_label_size, repeat=False, shuffle_mb=0)
     print('Loading dataset "%s"' % tfrecord_dir_b)
@@ -423,7 +424,7 @@ def create_lsun(tfrecord_dir, lmdb_dir, resolution=256, max_images=None):
             for _idx, (_key, value) in enumerate(txn.cursor()):
                 try:
                     try:
-                        img = cv2.imdecode(np.fromstring(value, dtype=np.uint8), 1)
+                        img = cv2.imdecode(np.frombuffer(value, dtype=np.uint8), 1)
                         if img is None:
                             raise IOError('cv2.imdecode failed')
                         img = img[:, :, ::-1] # BGR => RGB
@@ -432,7 +433,7 @@ def create_lsun(tfrecord_dir, lmdb_dir, resolution=256, max_images=None):
                     crop = np.min(img.shape[:2])
                     img = img[(img.shape[0] - crop) // 2 : (img.shape[0] + crop) // 2, (img.shape[1] - crop) // 2 : (img.shape[1] + crop) // 2]
                     img = PIL.Image.fromarray(img, 'RGB')
-                    img = img.resize((resolution, resolution), PIL.Image.ANTIALIAS)
+                    img = img.resize((resolution, resolution), PIL.Image.LANCZOS)
                     img = np.asarray(img)
                     img = img.transpose([2, 0, 1]) # HWC => CHW
                     tfr.add_image(img)
@@ -458,7 +459,7 @@ def create_lsun_wide(tfrecord_dir, lmdb_dir, width=512, height=384, max_images=N
             for idx, (_key, value) in enumerate(txn.cursor()):
                 try:
                     try:
-                        img = cv2.imdecode(np.fromstring(value, dtype=np.uint8), 1)
+                        img = cv2.imdecode(np.frombuffer(value, dtype=np.uint8), 1)
                         if img is None:
                             raise IOError('cv2.imdecode failed')
                         img = img[:, :, ::-1] # BGR => RGB
@@ -471,7 +472,7 @@ def create_lsun_wide(tfrecord_dir, lmdb_dir, width=512, height=384, max_images=N
 
                     img = img[(img.shape[0] - ch) // 2 : (img.shape[0] + ch) // 2]
                     img = PIL.Image.fromarray(img, 'RGB')
-                    img = img.resize((width, height), PIL.Image.ANTIALIAS)
+                    img = img.resize((width, height), PIL.Image.LANCZOS)
                     img = np.asarray(img)
                     img = img.transpose([2, 0, 1]) # HWC => CHW
 
@@ -507,42 +508,40 @@ def create_celeba(tfrecord_dir, celeba_dir, cx=89, cy=121):
 
 #----------------------------------------------------------------------------
 
-def create_from_images(tfrecord_dir, image_dir, shuffle, resize):
-    print('Loading images from "%s"' % image_dir)
-    assert type(resize)==int
-    assert resize%2 ==0
-    image_filenames = sorted(glob.glob(os.path.join(image_dir, '*')))
-    if len(image_filenames) == 0:
-        error('No input images found')
-    img = Image.open(image_filenames[0])
-    img = img.convert("RGB")
-    img = img_to_array(img)
-    img = cv2.resize(img, dsize=(resize,resize), interpolation=cv2.INTER_CUBIC)
-    img = np.asarray(img)
-    print(img.shape)
-    resolution = img.shape[0]
-    channels = img.shape[2] if img.ndim == 3 else 1
-    if img.shape[1] != resolution:
-        error('Input images must have the same width and height')
-    if resolution != 2 ** int(np.floor(np.log2(resolution))):
-        error('Input image resolution must be a power-of-two')
-    if channels not in [1, 3]:
-        error('Input images must be stored as RGB or grayscale')
-    print('here')
-    print(img.shape)
-    with TFRecordExporter(tfrecord_dir, len(image_filenames)) as tfr:
-        order = tfr.choose_shuffled_order() if shuffle else np.arange(len(image_filenames))
-        for idx in range(order.size):
-            img = PIL.Image.open(image_filenames[order[idx]])
-            img = img.convert("RGB")
-            img = img_to_array(img)
-            img = cv2.resize(img, dsize=(resize,resize), interpolation=cv2.INTER_CUBIC)
-            img = np.asarray(img)
-            if channels == 1:
-                img = img[np.newaxis, :, :] # HW => CHW
-            else:
-                img = img.transpose([2, 0, 1]) # HWC => CHW
-            tfr.add_image(img)
+def load_emote(filename, resolution, background):
+    """Prepare an RGB square without stretching or exposing transparent pixels."""
+    try:
+        with PIL.Image.open(filename) as source:
+            image = PIL.ImageOps.exif_transpose(source).convert('RGBA')
+    except (OSError, ValueError, PIL.Image.DecompressionBombError) as exc:
+        raise ValueError('Cannot decode image: %s' % Path(filename).name) from exc
+    scale = resolution / float(max(image.size))
+    size = tuple(max(1, round(dimension * scale)) for dimension in image.size)
+    image = image.resize(size, PIL.Image.LANCZOS)
+    canvas = PIL.Image.new('RGB', (resolution, resolution), background)
+    origin = tuple((resolution - dimension) // 2 for dimension in size)
+    canvas.paste(image, origin, image.getchannel('A'))
+    return np.asarray(canvas).transpose(2, 0, 1)
+
+
+def create_from_images(tfrecord_dir, image_dir, shuffle=1, resize=128, background='black', check_only=False):
+    if type(resize) is not int or resize < 4 or resize & (resize - 1):
+        raise ValueError('Resolution must be a power of two of at least 4 pixels')
+    extensions = {'.png', '.jpeg', '.jpg', '.gif', '.webp', '.bmp', '.tif', '.tiff'}
+    files = sorted(path for path in Path(image_dir).iterdir()
+                   if not path.name.startswith('.') and not path.is_symlink()
+                   and path.is_file() and path.suffix.lower() in extensions)
+    if not files:
+        raise ValueError('No supported input images found')
+    if check_only:
+        for path in files:
+            load_emote(path, resize, background)
+        print('Checked %d images at %dx%d.' % (len(files), resize, resize))
+        return
+    with TFRecordExporter(tfrecord_dir, len(files)) as tfr:
+        order = tfr.choose_shuffled_order() if shuffle else range(len(files))
+        for idx in order:
+            tfr.add_image(load_emote(files[idx], resize, background))
 
 #----------------------------------------------------------------------------
 
@@ -643,7 +642,9 @@ def execute_cmdline(argv):
     p.add_argument(     'tfrecord_dir',     help='New dataset directory to be created')
     p.add_argument(     'image_dir',        help='Directory containing the images')
     p.add_argument(     '--shuffle',        help='Randomize image order (default: 1)', type=int, default=1)
-    p.add_argument(     'resize',        help='Resize Image', type=int, default=128)
+    p.add_argument(     'resize',          help='Square resolution (default: 128)', type=int, nargs='?', default=128)
+    p.add_argument(     '--background',    choices=('black', 'white'), default='black', help='Padding and transparency color')
+    p.add_argument(     '--check-only',    action='store_true', help='Decode and check all inputs without writing TFRecords')
 
     p = add_command(    'create_from_hdf5', 'Create dataset from legacy HDF5 archive.',
                                             'create_from_hdf5 datasets/celebahq ~/downloads/celeba-hq-1024x1024.h5')
